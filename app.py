@@ -1,17 +1,18 @@
-import streamlit as st
-import pandas as pd
-from datetime import date
 import io
+from datetime import date
+import pandas as pd
+import streamlit as st
 
 # 1. Page Configuration & Custom Light Orange Theme (Shopee Brand Tone)
 st.set_page_config(
     page_title="UGM - Shopee Settlement & Escrow Processor",
     page_icon="🧡",
-    layout="wide"
+    layout="wide",
 )
 
 # Custom CSS for Light Orange Styling
-st.markdown("""
+st.markdown(
+    """
     <style>
     .stApp {
         background-color: #FFF7ED;
@@ -33,15 +34,34 @@ st.markdown("""
         margin: 5px 0 0 0;
     }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
 # App Header Banner
-st.markdown("""
+st.markdown(
+    """
     <div class="main-header">
         <h1>🧡 Shopee Financial Settlement & Escrow Processor</h1>
         <p>Urban Gardening Mom (UGM) Multi-Channel Accounting Engine</p>
     </div>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def clean_text(val, fallback=""):
+    if pd.isna(val):
+        return fallback
+    s = str(val).strip()
+    return fallback if s.lower() in ("", "nan", "none", "null") else s
+
+
+def pick_first_col(df, candidates, fallback=""):
+    for col in candidates:
+        if col in df.columns:
+            return df[col]
+    return pd.Series([fallback] * len(df), index=df.index)
 
 
 def load_shopee_income_df(uploaded_file):
@@ -68,13 +88,13 @@ st.sidebar.header("📁 Upload Raw Shopee Files")
 orders_file = st.sidebar.file_uploader(
     "1. Upload Shopee Orders Export (.xlsx / .csv)",
     type=["xlsx", "csv"],
-    key="shopee_orders_up"
+    key="shopee_orders_up",
 )
 
 income_file = st.sidebar.file_uploader(
     "2. Upload Shopee Income / Released Report (.xlsx / .csv)",
     type=["xlsx", "csv"],
-    key="shopee_income_up"
+    key="shopee_income_up",
 )
 
 st.sidebar.markdown("---")
@@ -85,7 +105,7 @@ default_end = date(2026, 11, 13)
 
 date_range = st.sidebar.date_input(
     "Target Order Creation Window",
-    value=(default_start, default_end)
+    value=(default_start, default_end),
 )
 
 if isinstance(date_range, tuple) and len(date_range) == 2:
@@ -121,7 +141,9 @@ if orders_file and income_file:
         start_ts = pd.Timestamp(start_date)
         end_ts = pd.Timestamp(end_date).replace(hour=23, minute=59, second=59)
 
-        sub_ord = df_ord[(df_ord["create_dt"] >= start_ts) & (df_ord["create_dt"] <= end_ts)].copy()
+        sub_ord = df_ord[
+            (df_ord["create_dt"] >= start_ts) & (df_ord["create_dt"] <= end_ts)
+        ].copy()
 
         if sub_ord.empty:
             st.warning(
@@ -130,37 +152,81 @@ if orders_file and income_file:
         else:
             # Ensure numeric gross sales column
             gross_col = "Product Subtotal" if "Product Subtotal" in sub_ord.columns else "Grand Total"
-            sub_ord[gross_col] = pd.to_numeric(sub_ord[gross_col], errors="coerce").fillna(0.0)
+            sub_ord["_gross_num"] = pd.to_numeric(sub_ord[gross_col], errors="coerce").fillna(0.0)
 
-            customer_col = "Receiver Name" if "Receiver Name" in sub_ord.columns else "Username (Buyer)"
-            address_col = "Delivery Address" if "Delivery Address" in sub_ord.columns else "Address"
+            sub_ord["_username_raw"] = pick_first_col(
+                sub_ord, ["Username (Buyer)", "Username", "Buyer Username"], ""
+            ).apply(lambda v: clean_text(v, ""))
+
+            sub_ord["_receiver_raw"] = pick_first_col(
+                sub_ord, ["Receiver Name", "Name", "Customer Name"], ""
+            ).apply(lambda v: clean_text(v, ""))
+
+            sub_ord["_city_raw"] = pick_first_col(
+                sub_ord, ["City", "Town", "District"], ""
+            ).apply(lambda v: clean_text(v, ""))
+
+            sub_ord["_prov_raw"] = pick_first_col(
+                sub_ord, ["Province", "Region", "State"], ""
+            ).apply(lambda v: clean_text(v, ""))
+
+            sub_ord["_addr_raw"] = pick_first_col(
+                sub_ord, ["Delivery Address", "Address"], ""
+            ).apply(lambda v: clean_text(v, "N/A"))
+
             phone_col = "Phone Number" if "Phone Number" in sub_ord.columns else None
             email_col = next((c for c in sub_ord.columns if "email" in c.lower()), None)
 
-            # Group multi-item orders by unique Order ID
-            agg_dict = {
-                "create_dt": "min",
-                customer_col: "first",
-                address_col: "first",
-                gross_col: "sum",
-            }
-            if phone_col:
-                agg_dict[phone_col] = "first"
-            if email_col:
-                agg_dict[email_col] = "first"
+            sub_ord["_phone_raw"] = (
+                sub_ord[phone_col].apply(lambda v: clean_text(v, "N/A")) if phone_col else "N/A"
+            )
+            sub_ord["_email_raw"] = (
+                sub_ord[email_col].apply(lambda v: clean_text(v, "N/A")) if email_col else "N/A"
+            )
 
-            ord_grouped = sub_ord.groupby("Order ID", as_index=False).agg(agg_dict)
+            # Group multi-item orders by unique Order ID
+            ord_grouped = sub_ord.groupby("Order ID", as_index=False).agg(
+                {
+                    "create_dt": "min",
+                    "_username_raw": "first",
+                    "_receiver_raw": "first",
+                    "_addr_raw": "first",
+                    "_city_raw": "first",
+                    "_prov_raw": "first",
+                    "_phone_raw": "first",
+                    "_email_raw": "first",
+                    "_gross_num": "sum",
+                }
+            )
+
+            def resolve_names(row):
+                u = clean_text(row["_username_raw"], "")
+                r = clean_text(row["_receiver_raw"], "")
+                final_u = u if u else (r if r else "Customer")
+                final_c = final_u
+                return pd.Series([final_c, final_u])
+
+            def resolve_city_prov(row):
+                city = clean_text(row["_city_raw"], "")
+                prov = clean_text(row["_prov_raw"], "")
+                if city and prov and city.lower() != prov.lower():
+                    return f"{city}, {prov}"
+                return city or prov or "N/A"
+
+            ord_grouped[["Customer Name", "Username"]] = ord_grouped.apply(resolve_names, axis=1)
+            ord_grouped["City / Province"] = ord_grouped.apply(resolve_city_prov, axis=1)
 
             ord_grouped["Order ID"] = ord_grouped["Order ID"].astype(str).str.strip()
-            ord_grouped["Customer Name"] = ord_grouped[customer_col].fillna("Customer").astype(str)
-            ord_grouped["Customer Address"] = ord_grouped[address_col].fillna("N/A").astype(str)
-            ord_grouped["Customer Contact Number"] = (
-                ord_grouped[phone_col].fillna("N/A").astype(str) if phone_col else "N/A"
+            ord_grouped["Customer Address"] = ord_grouped["_addr_raw"].apply(
+                lambda v: clean_text(v, "N/A")
             )
-            ord_grouped["Customer Email Address"] = (
-                ord_grouped[email_col].fillna("N/A").astype(str) if email_col else "N/A"
+            ord_grouped["Customer Contact Number"] = ord_grouped["_phone_raw"].apply(
+                lambda v: clean_text(v, "N/A")
             )
-            ord_grouped["Gross Sales"] = ord_grouped[gross_col].round(2)
+            ord_grouped["Customer Email Address"] = ord_grouped["_email_raw"].apply(
+                lambda v: clean_text(v, "N/A")
+            )
+            ord_grouped["Gross Sales"] = ord_grouped["_gross_num"].round(2)
             ord_grouped["Platform"] = "Shopee"
             ord_grouped["Transaction Date"] = ord_grouped["create_dt"].dt.strftime("%Y-%m-%d %H:%M")
 
@@ -183,7 +249,9 @@ if orders_file and income_file:
             final_cols = [
                 "Order ID",
                 "Customer Name",
+                "Username",
                 "Customer Address",
+                "City / Province",
                 "Customer Contact Number",
                 "Customer Email Address",
                 "Gross Sales",
@@ -254,7 +322,7 @@ if orders_file and income_file:
                 cleared_clean.to_excel(writer, sheet_name="Cleared Settlements", index=False)
                 escrow_clean.to_excel(writer, sheet_name="Shopee Pending Escrow", index=False)
 
-            st.sidebar.markdown("---")
+            st.markdown("---")
             st.sidebar.markdown("### 📥 Download Output")
             st.sidebar.download_button(
                 label=f"Download {output_filename}",
